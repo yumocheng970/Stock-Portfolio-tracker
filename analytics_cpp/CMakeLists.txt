@@ -1,4 +1,4 @@
-# Builds the pybind11 module analytics_cpp/_backtest_cpp*.so (C2).
+# Builds the pybind11 module analytics_cpp/_backtest_cpp*.so (C2 backtest + C3 sweep).
 # From the repo root, conda env spt-cpp:
 #   cmake -S analytics_cpp -B analytics_cpp/build -G Ninja -DCMAKE_BUILD_TYPE=Release
 #   cmake --build analytics_cpp/build
@@ -30,8 +30,16 @@ set(PYBIND11_FINDPYTHON ON)
 # pybind11 ships a CMake config file inside the conda env (share/cmake/pybind11).
 find_package(pybind11 CONFIG REQUIRED)
 
+# std::thread (C3 sweep) needs the platform's thread library (-pthread on Linux).
+find_package(Threads REQUIRED)
+
+# Write build/compile_commands.json: the exact compile line of every file
+# (bench_sweep.py reads the real flags from it).
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
 # One Python extension module; the name must match PYBIND11_MODULE(...) in bindings.cpp.
-pybind11_add_module(_backtest_cpp src/bindings.cpp src/backtest.cpp)
+pybind11_add_module(_backtest_cpp src/bindings.cpp src/backtest.cpp src/sweep.cpp)
+target_link_libraries(_backtest_cpp PRIVATE Threads::Threads)
 
 # Warnings on. -ffp-contract=off: never fuse multiply + add, so every operation is
 # rounded exactly as in Python. Never -ffast-math or -O3.

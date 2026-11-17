@@ -3,6 +3,9 @@
 Step 1: the grid, the shared-prefix SMA and sweep_ref against C1
 (backtest_ref), bit for bit.
 Step 2: sweep_numpy against sweep_ref, bit for bit (and its SMA against C1).
+Step 3: the C++ sweep (_backtest_cpp.sweep) against sweep_ref and C1, bit for
+bit, for 1, 2, ... and all threads. If the module is not built, every C++ test
+FAILS (never skips) with the build command, like test_cpp_parity.py.
 Floats are compared as 64-bit patterns (view(np.uint64)), so NaN positions
 and -0.0 vs 0.0 count too; ints exactly (and dtype int64).
 Real-cache tests skip if prices.npz is missing (python -m analytics_cpp.build_cache).
@@ -16,9 +19,29 @@ import pytest
 from analytics_cpp import backtest_ref, prices_cache, sweep_grid, sweep_numpy, sweep_ref
 from analytics_cpp.sweep_grid import METRIC_FLOATS, METRIC_INTS, METRICS
 from analytics_cpp.tests.test_backtest_ref import CLOSE, OPEN
+from analytics_cpp.tests.test_cpp_parity import BUILD_CMD
 
-SWEEPS = [sweep_ref.sweep, sweep_numpy.sweep]
-SWEEP_IDS = ["ref", "numpy"]
+try:
+    from analytics_cpp import _backtest_cpp
+    IMPORT_ERROR = None
+except ImportError as exc:
+    _backtest_cpp = None
+    IMPORT_ERROR = exc
+
+
+def cpp():
+    """The C++ module; FAIL (never skip) when it is not built."""
+    if _backtest_cpp is None:
+        pytest.fail(f"C++ module not built ({IMPORT_ERROR}). Build first: {BUILD_CMD}")
+    return _backtest_cpp
+
+
+def cpp_sweep(*args, **kwargs):
+    return cpp().sweep(*args, **kwargs)
+
+
+SWEEPS = [sweep_ref.sweep, sweep_numpy.sweep, cpp_sweep]
+SWEEP_IDS = ["ref", "numpy", "cpp"]
 
 
 def float_bits(x):
@@ -232,6 +255,186 @@ def test_numpy_pow_cases():
     # exponent 50.4, equity < 0: ValueError (math domain error)
     with pytest.raises(ValueError, match="math domain error"):
         sweep_numpy.sweep(HAND_OPEN, HAND_CLOSE, [2], [3], 5, 20000)
+
+
+# --- C++ sweep == sweep_ref (and C1) -----------------------------------------
+
+def max_threads():
+    return cpp().hardware_threads()
+
+
+def test_hardware_threads():
+    assert max_threads() >= 1
+
+
+def test_cpp_sma_all_windows_real_cache(stocks, c1_smas):
+    """The SMAs the C++ sweep uses (days start-1..T-2): bitwise equal to backtest_ref.sma."""
+    _, _, close = stocks
+    T, t0 = close.shape[0], sweep_grid.START
+    windows = list(ALL_WINDOWS)
+    for j in range(close.shape[1]):
+        smas = cpp().sma_signal_days(close[:, j], windows, t0)
+        assert smas.dtype == np.float64 and smas.shape == (len(windows), T - t0)
+        for i, w in enumerate(windows):
+            assert_same_bits(f"stock {j} w={w}", smas[i], c1_smas[j, w][t0 - 1:T - 1])
+
+
+@pytest.mark.parametrize("w", [1, 2, 3, 9])
+def test_cpp_sma_hand_series_start_equals_window(w):
+    smas = cpp().sma_signal_days(CLOSE, [w], w)
+    assert_same_bits(f"w={w}", smas[0], backtest_ref.sma([float(x) for x in CLOSE], w)[w - 1:-1])
+
+
+def test_cpp_sma_window_order_is_kept():
+    smas = cpp().sma_signal_days(CLOSE, [3, 1, 2], 3)
+    for i, w in enumerate([3, 1, 2]):
+        assert_same_bits(f"w={w}", smas[i], backtest_ref.sma([float(x) for x in CLOSE], w)[2:-1])
+
+
+@pytest.mark.parametrize("windows, start, message", [
+    ([0], 3, "1 .. start"),
+    ([4], 3, "1 .. start"),
+    ([2, 2], 3, "unique"),
+    ([2], 10, "start must be <= T - 1"),
+])
+def test_cpp_sma_invalid(windows, start, message):
+    with pytest.raises(ValueError, match=message):
+        cpp().sma_signal_days(CLOSE, windows, start)
+
+
+def thread_counts():
+    return [1, 2, max_threads()]
+
+
+def test_cpp_bench_grid_real_cache_all_thread_counts(stocks, ref_bench):
+    _, open_, close = stocks
+    pair_short, pair_long = sweep_grid.bench_pairs()
+    for n in thread_counts():
+        out = cpp().sweep(open_, close, pair_short, pair_long, sweep_grid.START, sweep_grid.COST_BPS, n)
+        assert_same_sweep(f"bench grid, {n} threads", out, ref_bench)
+
+
+@pytest.fixture(scope="module")
+def cpp_full(stocks):
+    """The C++ sweep on the full grid with all threads (about 0.3 s)."""
+    _, open_, close = stocks
+    pair_short, pair_long = sweep_grid.full_pairs()
+    return cpp().sweep(open_, close, pair_short, pair_long, sweep_grid.START, sweep_grid.COST_BPS, 0)
+
+
+def test_cpp_full_grid_thread_counts_identical(stocks, cpp_full):
+    _, open_, close = stocks
+    pair_short, pair_long = sweep_grid.full_pairs()
+    for n in (1, 2, 3, 7):
+        out = cpp().sweep(open_, close, pair_short, pair_long, sweep_grid.START, sweep_grid.COST_BPS, n)
+        assert_same_sweep(f"full grid, {n} vs {max_threads()} threads", out, cpp_full)
+
+
+def test_cpp_full_grid_spot_check_vs_backtest(stocks, cpp_full):
+    """200 random (stock, pair) items of the full grid == backtest_ref.backtest (C1)."""
+    _, open_, close = stocks
+    pair_short, pair_long = sweep_grid.full_pairs()
+    rng = np.random.default_rng(5200)
+    items = rng.choice(close.shape[1] * len(pair_short), size=200, replace=False)
+    for item in items.tolist():
+        j, p = divmod(item, len(pair_short))
+        s, l = int(pair_short[p]), int(pair_long[p])
+        m = backtest_ref.backtest(open_[:, j], close[:, j], s, l, sweep_grid.COST_BPS, sweep_grid.START).metrics
+        for key in METRIC_FLOATS:
+            assert float_bits(cpp_full[key][j, p]) == float_bits(m[key]), \
+                f"stock {j} short={s} long={l} {key}: C++ {cpp_full[key][j, p]!r} vs C1 {m[key]!r}"
+        for key in METRIC_INTS:
+            assert cpp_full[key][j, p] == m[key], f"stock {j} short={s} long={l} {key}"
+
+
+@pytest.mark.parametrize("n_threads", [1, 3, 1000])
+@pytest.mark.parametrize("start, cost_bps", RANDOM_CASES)
+def test_cpp_random_stocks(start, cost_bps, n_threads):
+    # 1000 threads > 36 items: the thread count is cut to the number of items
+    open_, close = random_stocks(7, 60, 3)
+    pair_short, pair_long = sweep_grid.pairs([1, 2, 5, 10], [3, 10, 20])
+    assert_same_sweep(f"start={start} cost={cost_bps} threads={n_threads}",
+                      cpp().sweep(open_, close, pair_short, pair_long, start, cost_bps, n_threads),
+                      sweep_ref.sweep(open_, close, pair_short, pair_long, start, cost_bps))
+
+
+def test_cpp_strided_input_is_converted():
+    # a non-contiguous [T, N] view is copied by pybind11 first; the result is the same
+    open_, close = random_stocks(10, 60, 6)
+    args = ([1, 2, 5], [3, 10, 20], 25, 5.0)
+    assert not close[:, ::2].flags["C_CONTIGUOUS"]
+    assert_same_sweep("strided", cpp().sweep(open_[:, ::2], close[:, ::2], *args),
+                      sweep_ref.sweep(open_[:, ::2], close[:, ::2], *args))
+
+
+def test_cpp_one_window_day():
+    open_, close = random_stocks(9, 11, 2)
+    args = (open_, close, [1, 2, 5], [10, 10, 10], 10, 5.0)
+    assert_same_sweep("N = 1", cpp().sweep(*args), sweep_ref.sweep(*args))
+
+
+def test_cpp_infinite_price_nan_path():
+    open_, close = HAND_OPEN.copy(), HAND_CLOSE.copy()
+    close[8, 0] = math.inf
+    args = (open_, close, [1, 2], [2, 3], 3)
+    out = cpp().sweep(*args)
+    assert_same_sweep("inf price", out, sweep_ref.sweep(*args))
+    assert np.isnan(out["total_return"]).any()
+
+
+def test_cpp_pow_cases():
+    args = (HAND_OPEN, HAND_CLOSE, [2], [3], 3, 20000)
+    assert_same_sweep("pow", cpp().sweep(*args), sweep_ref.sweep(*args))
+    for n in thread_counts():
+        with pytest.raises(ValueError, match="math domain error"):
+            cpp().sweep(HAND_OPEN, HAND_CLOSE, [2], [3], 5, 20000, n)
+
+
+def test_cpp_pow_overflow():
+    # entry at open 1, close 100: equity 100, N = 1 -> 100 ** 252 overflows
+    args = (np.array([[10.0], [10.0], [1.0]]), np.array([[10.0], [20.0], [100.0]]), [1], [2], 2)
+    with pytest.raises(OverflowError, match="math range error"):
+        sweep_ref.sweep(*args)
+    with pytest.raises(OverflowError, match="math range error"):
+        cpp().sweep(*args)
+
+
+# Two stocks, cost 20000 bps (c = 2), pair (1, 2), start 3 (N = 5, exponent 50.4):
+# A: entry at open 1, close 1e7 and rising -> equity ~1e7 -> e ** 50.4 overflows
+# B: entry at open 3, close 3.03 -> r = -1.99, equity < 0 -> math domain error
+STOCK_A = ([1, 2, 3, 1, 1, 1, 1, 1], [1, 2, 3, 1e7, 1.01e7, 1.02e7, 1.03e7, 1.04e7])
+STOCK_B = ([1, 2, 3, 3, 3, 3, 3, 3], [1, 2, 3, 3.03, 3.06, 3.09, 3.12, 3.15])
+
+
+@pytest.mark.parametrize("first, second, error", [
+    (STOCK_A, STOCK_B, OverflowError),
+    (STOCK_B, STOCK_A, ValueError),
+])
+def test_cpp_first_error_wins_for_any_thread_count(first, second, error):
+    """Several items fail: every thread count raises the error of the FIRST failing
+    item (stock-major order), the same one sweep_ref raises."""
+    open_ = np.array([first[0], second[0]], dtype=np.float64).T
+    close = np.array([first[1], second[1]], dtype=np.float64).T
+    args = (open_, close, [1], [2], 3, 20000)
+    with pytest.raises(error):
+        sweep_ref.sweep(*args)
+    for n in (1, 2, 16):
+        with pytest.raises(error):
+            cpp().sweep(*args, n)
+
+
+@pytest.mark.parametrize("n_threads", [-1])
+def test_cpp_negative_threads(n_threads):
+    with pytest.raises(ValueError, match="n_threads must be >= 0"):
+        cpp().sweep(HAND_OPEN, HAND_CLOSE, [2], [3], 3, 0.0, n_threads)
+
+
+def test_cpp_none_and_zero_threads_mean_all():
+    open_, close = random_stocks(11, 60, 3)
+    args = (open_, close, [1, 2, 5], [3, 10, 20], 25, 5.0)
+    want = sweep_ref.sweep(*args)
+    assert_same_sweep("None", cpp().sweep(*args, None), want)
+    assert_same_sweep("0", cpp().sweep(*args, 0), want)
 
 
 @pytest.mark.parametrize("sweep", SWEEPS, ids=SWEEP_IDS)

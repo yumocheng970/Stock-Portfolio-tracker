@@ -7,6 +7,7 @@
 //   close[t] / open[t] - 1.0 - c  means  ((close[t] / open[t]) - 1.0) - c;
 // - built with -ffp-contract=off (no fused multiply-add) and no -ffast-math.
 #include "backtest.hpp"
+#include "pymath.hpp"   // python_pow (Python's math.pow, shared with sweep.cpp)
 
 #include <cmath>
 #include <limits>
@@ -84,22 +85,6 @@ static std::vector<double> equity_curve(const std::vector<double>& r) {
         curve.push_back(e);
     }
     return curve;
-}
-
-// Python's math.pow(x, y), for the finite y = 252.0 / N used here.
-// std::pow returns NaN or inf where math.pow raises instead (CPython rule:
-// finite non-zero x, non-finite result -> NaN = ValueError "math domain error",
-// inf = OverflowError "math range error"). pybind11 turns std::domain_error into
-// ValueError and std::overflow_error into OverflowError.
-static double python_pow(double x, double y) {
-    const double result = std::pow(x, y);
-    if (std::isfinite(x) && x != 0.0 && !std::isfinite(result)) {
-        if (std::isnan(result)) {
-            throw std::domain_error("math domain error");    // negative x, non-integer y
-        }
-        throw std::overflow_error("math range error");       // result too large
-    }
-    return result;
 }
 
 // Python: compute_metrics(r, equity, trades).
