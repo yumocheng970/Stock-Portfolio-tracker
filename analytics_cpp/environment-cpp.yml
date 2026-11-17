@@ -1,0 +1,12 @@
+name: spt-cpp
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - numpy
+  - psycopg
+  - pytest
+  - cmake
+  - ninja
+  - pybind11
+  - cxx-compiler
