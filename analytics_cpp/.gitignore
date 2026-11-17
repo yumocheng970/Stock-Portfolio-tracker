@@ -1,2 +1,5 @@
 # Local price cache built by build_cache.py (rebuild any time; never committed)
 data/
+# C++ build tree and the built extension module (cmake --build analytics_cpp/build)
+build/
+*.so
