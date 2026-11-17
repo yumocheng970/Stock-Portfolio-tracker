@@ -1,8 +1,10 @@
 """C3 sweep tests.
 
 Step 1: the grid, the shared-prefix SMA and sweep_ref against C1
-(backtest_ref), bit for bit. Floats are compared as 64-bit patterns
-(view(np.uint64)), so NaN positions and -0.0 vs 0.0 count too; ints exactly.
+(backtest_ref), bit for bit.
+Step 2: sweep_numpy against sweep_ref, bit for bit (and its SMA against C1).
+Floats are compared as 64-bit patterns (view(np.uint64)), so NaN positions
+and -0.0 vs 0.0 count too; ints exactly (and dtype int64).
 Real-cache tests skip if prices.npz is missing (python -m analytics_cpp.build_cache).
 """
 import math
@@ -11,9 +13,12 @@ import re
 import numpy as np
 import pytest
 
-from analytics_cpp import backtest_ref, prices_cache, sweep_grid, sweep_ref
-from analytics_cpp.sweep_grid import METRIC_FLOATS, METRIC_INTS
+from analytics_cpp import backtest_ref, prices_cache, sweep_grid, sweep_numpy, sweep_ref
+from analytics_cpp.sweep_grid import METRIC_FLOATS, METRIC_INTS, METRICS
 from analytics_cpp.tests.test_backtest_ref import CLOSE, OPEN
+
+SWEEPS = [sweep_ref.sweep, sweep_numpy.sweep]
+SWEEP_IDS = ["ref", "numpy"]
 
 
 def float_bits(x):
@@ -27,6 +32,18 @@ def assert_same_bits(label, a, b):
     if len(differ):
         i = differ[0]
         pytest.fail(f"{label}: {len(differ)} values differ, first at [{i}]: {a.flat[i]!r} vs {b.flat[i]!r}")
+
+
+def assert_same_sweep(label, got, want):
+    """Two sweep outputs: the same keys, dtypes, shapes and bits."""
+    assert list(got) == list(want) == list(METRICS), label
+    for key in METRIC_FLOATS:
+        assert got[key].dtype == want[key].dtype == np.float64, f"{label} {key}"
+        assert_same_bits(f"{label} {key}", got[key], want[key])
+    for key in METRIC_INTS:
+        assert got[key].dtype == want[key].dtype == np.int64, f"{label} {key}"
+        assert got[key].shape == want[key].shape, f"{label} {key}"
+        assert np.array_equal(got[key], want[key]), f"{label} {key}"
 
 
 def assert_matches_backtest(out, open_, close, pair_short, pair_long, start, cost_bps, label=""):
@@ -52,6 +69,25 @@ def stocks():
     if not prices_cache.DEFAULT_PATH.exists():
         pytest.skip("run build_cache first (python -m analytics_cpp.build_cache)")
     return sweep_grid.stock_arrays(prices_cache.load())
+
+
+ALL_WINDOWS = range(5, 301)
+
+
+@pytest.fixture(scope="module")
+def c1_smas(stocks):
+    """backtest_ref.sma for every window 5..300 and every stock, computed once (about 27 s)."""
+    _, _, close = stocks
+    return {(j, w): np.array(backtest_ref.sma(close[:, j].tolist(), w))
+            for j in range(close.shape[1]) for w in ALL_WINDOWS}
+
+
+@pytest.fixture(scope="module")
+def ref_bench(stocks):
+    """sweep_ref on the benchmark grid (about 8 s), shared by the parity tests."""
+    _, open_, close = stocks
+    pair_short, pair_long = sweep_grid.bench_pairs()
+    return sweep_ref.sweep(open_, close, pair_short, pair_long, sweep_grid.START, sweep_grid.COST_BPS)
 
 
 # --- the grid -----------------------------------------------------------------
@@ -92,16 +128,34 @@ def test_sma_shared_hand_series():
         assert_same_bits(f"w={w}", values, backtest_ref.sma([float(x) for x in CLOSE], w))
 
 
-def test_sma_shared_all_windows_real_cache(stocks):
-    """Every window 5..300, every stock: bitwise equal to backtest_ref.sma (about 30 s)."""
+def test_sma_shared_all_windows_real_cache(stocks, c1_smas):
+    """Every window 5..300, every stock: bitwise equal to backtest_ref.sma."""
     _, _, close = stocks
-    windows = range(5, 301)
     for j in range(close.shape[1]):
-        col = close[:, j].tolist()
-        smas = sweep_ref.sma_shared(col, windows)
-        assert sorted(smas) == list(windows)
-        for w in windows:
-            assert_same_bits(f"stock {j} w={w}", smas[w], backtest_ref.sma(col, w))
+        smas = sweep_ref.sma_shared(close[:, j].tolist(), ALL_WINDOWS)
+        assert sorted(smas) == list(ALL_WINDOWS)
+        for w in ALL_WINDOWS:
+            assert_same_bits(f"stock {j} w={w}", smas[w], c1_smas[j, w])
+
+
+def test_numpy_sma_all_windows_real_cache(stocks, c1_smas):
+    """NumPy SMA on the signal days start-1..T-2: bitwise equal to backtest_ref.sma there."""
+    _, _, close = stocks
+    T, t0 = close.shape[0], sweep_grid.START
+    smas = sweep_numpy.sma_window_days(np.ascontiguousarray(close.T), ALL_WINDOWS, t0)
+    assert sorted(smas) == list(ALL_WINDOWS)
+    for w in ALL_WINDOWS:
+        assert smas[w].shape == (close.shape[1], T - t0)
+        for j in range(close.shape[1]):
+            assert_same_bits(f"stock {j} w={w}", smas[w][j], c1_smas[j, w][t0 - 1:T - 1])
+
+
+@pytest.mark.parametrize("w", [1, 2, 3, 9])
+def test_numpy_sma_hand_series_start_equals_window(w):
+    # t0 = w: the first signal day t0-1 = w-1 is the first defined SMA day
+    close_t = np.array([CLOSE], dtype=np.float64)
+    smas = sweep_numpy.sma_window_days(close_t, [w], w)
+    assert_same_bits(f"w={w}", smas[w][0], backtest_ref.sma([float(x) for x in CLOSE], w)[w - 1:-1])
 
 
 # --- sweep_ref == backtest_ref.backtest, pair by pair -------------------------
@@ -114,7 +168,10 @@ def random_stocks(seed, T, N):
     return open_, close
 
 
-@pytest.mark.parametrize("start, cost_bps", [(20, 0.0), (20, 10.0), (35, 2.5), (59, 50.0)])
+RANDOM_CASES = [(20, 0.0), (20, 10.0), (35, 2.5), (59, 50.0)]
+
+
+@pytest.mark.parametrize("start, cost_bps", RANDOM_CASES)
 def test_random_stocks_match_backtest(start, cost_bps):
     open_, close = random_stocks(7, 60, 3)
     pair_short, pair_long = sweep_grid.pairs([1, 2, 5, 10], [3, 10, 20])
@@ -132,10 +189,56 @@ def test_small_grid_real_cache_matches_backtest(stocks):
     assert np.all(out["n_days"] == close.shape[0] - sweep_grid.START)
 
 
-def test_inputs_unchanged():
+# --- sweep_numpy == sweep_ref -------------------------------------------------
+
+def test_numpy_bench_grid_real_cache(stocks, ref_bench):
+    _, open_, close = stocks
+    pair_short, pair_long = sweep_grid.bench_pairs()
+    out = sweep_numpy.sweep(open_, close, pair_short, pair_long, sweep_grid.START, sweep_grid.COST_BPS)
+    assert_same_sweep("bench grid", out, ref_bench)
+
+
+@pytest.mark.parametrize("start, cost_bps", RANDOM_CASES)
+def test_numpy_random_stocks(start, cost_bps):
+    open_, close = random_stocks(7, 60, 3)
+    pair_short, pair_long = sweep_grid.pairs([1, 2, 5, 10], [3, 10, 20])
+    assert_same_sweep(f"start={start} cost={cost_bps}",
+                      sweep_numpy.sweep(open_, close, pair_short, pair_long, start, cost_bps),
+                      sweep_ref.sweep(open_, close, pair_short, pair_long, start, cost_bps))
+
+
+def test_numpy_one_window_day():
+    # T = 11, long = 10, start = 10: N = 1, the Sharpe "N < 2" branch
+    open_, close = random_stocks(9, 11, 2)
+    args = (open_, close, [1, 2, 5], [10, 10, 10], 10, 5.0)
+    assert_same_sweep("N = 1", sweep_numpy.sweep(*args), sweep_ref.sweep(*args))
+
+
+def test_numpy_infinite_price_nan_path():
+    # +inf passes the "> 0" check; equity becomes inf, then inf * 0 = NaN.
+    # C1's "if e > peak" / "if dd > max_dd" ignore NaN; NumPy must too (fmax).
+    open_, close = HAND_OPEN.copy(), HAND_CLOSE.copy()
+    close[8, 0] = math.inf
+    args = (open_, close, [1, 2], [2, 3], 3)
+    out = sweep_numpy.sweep(*args)
+    assert_same_sweep("inf price", out, sweep_ref.sweep(*args))
+    assert np.isnan(out["total_return"]).any()           # the NaN path really ran
+
+
+def test_numpy_pow_cases():
+    # exponent 36 (an integer), equity < 0: a valid number, the same bits
+    args = (HAND_OPEN, HAND_CLOSE, [2], [3], 3, 20000)
+    assert_same_sweep("pow", sweep_numpy.sweep(*args), sweep_ref.sweep(*args))
+    # exponent 50.4, equity < 0: ValueError (math domain error)
+    with pytest.raises(ValueError, match="math domain error"):
+        sweep_numpy.sweep(HAND_OPEN, HAND_CLOSE, [2], [3], 5, 20000)
+
+
+@pytest.mark.parametrize("sweep", SWEEPS, ids=SWEEP_IDS)
+def test_inputs_unchanged(sweep):
     open_, close = random_stocks(8, 40, 2)
     before = (open_.copy(), close.copy())
-    sweep_ref.sweep(open_, close, *sweep_grid.pairs([2, 3], [5, 10]), 12, 5.0)
+    sweep(open_, close, *sweep_grid.pairs([2, 3], [5, 10]), 12, 5.0)
     assert_same_bits("open", open_, before[0])
     assert_same_bits("close", close, before[1])
 
@@ -146,6 +249,7 @@ HAND_OPEN = np.array([OPEN], dtype=np.float64).T     # [10, 1]
 HAND_CLOSE = np.array([CLOSE], dtype=np.float64).T
 
 
+@pytest.mark.parametrize("sweep", SWEEPS, ids=SWEEP_IDS)
 @pytest.mark.parametrize("short, long, start, cost_bps", [
     (3, 3, 3, 0.0),           # short == long
     (5, 3, 5, 0.0),           # short > long
@@ -156,26 +260,37 @@ HAND_CLOSE = np.array([CLOSE], dtype=np.float64).T
     (2, 3, 3, math.nan),
     (2, 10, 10, 0.0),         # T = 10 < long + 1
 ])
-def test_invalid_arguments_like_backtest(short, long, start, cost_bps):
+def test_invalid_arguments_like_backtest(sweep, short, long, start, cost_bps):
     with pytest.raises(ValueError) as expected:
         backtest_ref.backtest(OPEN, CLOSE, short, long, cost_bps, start)
     with pytest.raises(ValueError, match="^" + re.escape(str(expected.value)) + "$"):
-        sweep_ref.sweep(HAND_OPEN, HAND_CLOSE, [short], [long], start, cost_bps)
+        sweep(HAND_OPEN, HAND_CLOSE, [short], [long], start, cost_bps)
 
 
-def test_one_bad_pair_rejects_the_whole_grid():
+@pytest.mark.parametrize("sweep", SWEEPS, ids=SWEEP_IDS)
+def test_one_bad_pair_rejects_the_whole_grid(sweep):
     with pytest.raises(ValueError, match="short must be < long"):
-        sweep_ref.sweep(HAND_OPEN, HAND_CLOSE, [2, 4], [3, 3], 3)
+        sweep(HAND_OPEN, HAND_CLOSE, [2, 4], [3, 3], 3)
 
 
+@pytest.mark.parametrize("sweep", SWEEPS, ids=SWEEP_IDS)
 @pytest.mark.parametrize("bad, value", [("close", math.nan), ("open", 0.0), ("open", -1.0)])
-def test_invalid_prices(bad, value):
+def test_invalid_prices(sweep, bad, value):
     open_, close = HAND_OPEN.copy(), HAND_CLOSE.copy()
     (close if bad == "close" else open_)[9, 0] = value
     with pytest.raises(ValueError, match=f"{bad} must be positive numbers without NaN"):
-        sweep_ref.sweep(open_, close, [2], [3], 3)
+        sweep(open_, close, [2], [3], 3)
 
 
+@pytest.mark.parametrize("sweep", SWEEPS, ids=SWEEP_IDS)
+def test_bad_open_is_reported_before_bad_close(sweep):
+    open_, close = HAND_OPEN.copy(), HAND_CLOSE.copy()
+    open_[9, 0], close[0, 0] = 0.0, math.nan
+    with pytest.raises(ValueError, match="open must be positive"):
+        sweep(open_, close, [2], [3], 3)
+
+
+@pytest.mark.parametrize("sweep", SWEEPS, ids=SWEEP_IDS)
 @pytest.mark.parametrize("open_, close, pair_short, pair_long, message", [
     (OPEN, CLOSE, [2], [3], "must be 2-D"),
     (HAND_OPEN[:-1], HAND_CLOSE, [2], [3], "same shape"),
@@ -183,14 +298,15 @@ def test_invalid_prices(bad, value):
     (HAND_OPEN, HAND_CLOSE, [], [], "at least one pair"),
     (np.empty((10, 0)), np.empty((10, 0)), [2], [3], "at least one stock"),
 ])
-def test_invalid_shapes(open_, close, pair_short, pair_long, message):
+def test_invalid_shapes(sweep, open_, close, pair_short, pair_long, message):
     with pytest.raises(ValueError, match=message):
-        sweep_ref.sweep(open_, close, pair_short, pair_long, 3)
+        sweep(open_, close, pair_short, pair_long, 3)
 
 
-def test_float_window_is_type_error():
+@pytest.mark.parametrize("sweep", SWEEPS, ids=SWEEP_IDS)
+def test_float_window_is_type_error(sweep):
     with pytest.raises(TypeError):
-        sweep_ref.sweep(HAND_OPEN, HAND_CLOSE, [2.5], [3], 3)
+        sweep(HAND_OPEN, HAND_CLOSE, [2.5], [3], 3)
 
 
 def test_pow_errors_like_backtest():

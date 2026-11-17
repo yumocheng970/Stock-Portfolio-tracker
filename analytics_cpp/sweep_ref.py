@@ -44,18 +44,15 @@ def sma_shared(close, windows):
     return out
 
 
-def check_inputs(open_, close, pair_short, pair_long, start, cost_bps):
-    """The checks of backtest_ref.backtest for every pair, in the same order and
-    with the same messages (prices first, then windows, start, cost).
-    Returns (open columns, close columns, shorts, longs, start, c)."""
+def check_shapes(open_, close, pair_short, pair_long, start):
+    """Shapes and int arguments. Returns (open, close, shorts, longs, start)."""
     open_ = np.asarray(open_, dtype=np.float64)
     close = np.asarray(close, dtype=np.float64)
     if open_.ndim != 2 or close.ndim != 2:
         raise ValueError("open and close must be 2-D [T, N]")
     if open_.shape != close.shape:
         raise ValueError("open and close must have the same shape")
-    T, N = close.shape
-    if N < 1:
+    if close.shape[1] < 1:
         raise ValueError("need at least one stock")
 
     shorts = [operator.index(s) for s in pair_short]     # ints only (TypeError for 2.5)
@@ -65,11 +62,11 @@ def check_inputs(open_, close, pair_short, pair_long, start, cost_bps):
     if len(shorts) < 1:
         raise ValueError("need at least one pair")
     start = operator.index(start)
+    return open_, close, shorts, longs, start
 
-    # Columns as lists of Python floats; _check_prices rejects NaN and <= 0.
-    open_cols = [backtest_ref._check_prices("open", open_[:, j]) for j in range(N)]
-    close_cols = [backtest_ref._check_prices("close", close[:, j]) for j in range(N)]
 
+def check_windows(shorts, longs, T, start):
+    """backtest_ref.backtest's window / start checks, pair by pair in grid order."""
     for short, long in zip(shorts, longs):
         if short < 1:
             raise ValueError("short must be >= 1")
@@ -81,9 +78,26 @@ def check_inputs(open_, close, pair_short, pair_long, start, cost_bps):
             raise ValueError(f"start must be >= long ({long})")
         if start > T - 1:
             raise ValueError(f"start must be <= T - 1 ({T - 1})")
+
+
+def check_cost(cost_bps):
+    """Returns c = cost_bps / 10000."""
     if not cost_bps >= 0:                   # also catches NaN
         raise ValueError("cost_bps must be >= 0")
-    return open_cols, close_cols, shorts, longs, start, cost_bps / 10000.0
+    return cost_bps / 10000.0
+
+
+def check_inputs(open_, close, pair_short, pair_long, start, cost_bps):
+    """The checks of backtest_ref.backtest for every pair, in the same order and
+    with the same messages (prices first, then windows, start, cost).
+    Returns (open columns, close columns, shorts, longs, start, c)."""
+    open_, close, shorts, longs, start = check_shapes(open_, close, pair_short, pair_long, start)
+    N = close.shape[1]
+    # Columns as lists of Python floats; _check_prices rejects NaN and <= 0.
+    open_cols = [backtest_ref._check_prices("open", open_[:, j]) for j in range(N)]
+    close_cols = [backtest_ref._check_prices("close", close[:, j]) for j in range(N)]
+    check_windows(shorts, longs, close.shape[0], start)
+    return open_cols, close_cols, shorts, longs, start, check_cost(cost_bps)
 
 
 def sweep(open_, close, pair_short, pair_long, start, cost_bps=0.0):
