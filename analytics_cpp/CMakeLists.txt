@@ -31,7 +31,7 @@ set(PYBIND11_FINDPYTHON ON)
 find_package(pybind11 CONFIG REQUIRED)
 
 # One Python extension module; the name must match PYBIND11_MODULE(...) in bindings.cpp.
-pybind11_add_module(_backtest_cpp src/bindings.cpp)
+pybind11_add_module(_backtest_cpp src/bindings.cpp src/backtest.cpp)
 
 # Warnings on. -ffp-contract=off: never fuse multiply + add, so every operation is
 # rounded exactly as in Python. Never -ffast-math or -O3.
