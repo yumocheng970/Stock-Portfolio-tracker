@@ -2,6 +2,8 @@
 
 C1 is a Python **reference** backtester for a moving-average crossover strategy: one ticker, long or flat.
 C2 (C++) must reproduce it: positions and trades exactly, metrics to about 1e-12.
+C3 runs a parameter sweep (every (short, long) pair on all 25 stocks) four ways, pure Python, NumPy, C++ and
+multithreaded C++, with bit-identical results, and benchmarks them (see "C3" below).
 That is why every rule below is written out in full and the code uses plain loops.
 
 ## Run (from the repo root, conda env `spt-cpp`)
@@ -12,6 +14,7 @@ python -m analytics_cpp.build_cache                 # read-only DB -> analytics_
 python -m analytics_cpp.backtest_cli NVDA --short 20 --long 50
 python -m analytics_cpp.backtest_cli NVDA --short 50 --long 200 --start 300 --cost-bps 5
 python -m pytest analytics_cpp/tests -q
+python -m analytics_cpp.bench_sweep --quick             # C3 benchmark smoke test (about 30 s, writes nothing)
 ```
 
 - **CLI options:** `--start` is the first window day as an index into the cache dates (default = `--long`).
@@ -28,8 +31,11 @@ python -m pytest analytics_cpp/tests -q
 | `prices_cache.py` | `save` / `load` of the cache (`np.load(allow_pickle=False)`) |
 | `backtest_ref.py` | the reference backtester (pure functions, no IO) |
 | `backtest_cli.py` | one ticker + windows → strategy vs buy-and-hold table |
-| `tests/` | cache round trip + split check, hand-computed backtest, CLI, C++ parity |
-| `CMakeLists.txt`, `src/` | C2: the C++17 backtester and its pybind11 module (see "C2" below) |
+| `tests/` | cache round trip + split check, hand-computed backtest, CLI, C++ parity, sweep parity |
+| `CMakeLists.txt`, `src/` | C2 + C3: the C++17 backtester and sweep, and their pybind11 module (see "C2", "C3") |
+| `sweep_grid.py` | C3: the ONE definition of the sweep grid, start, cost and pair order |
+| `sweep_ref.py`, `sweep_numpy.py` | C3: the pure-Python and NumPy sweeps |
+| `bench_sweep.py` | C3: the benchmark → `results/bench_sweep.md` + `.json` (committed), `data/sweep_full_cpp.npz` (git-ignored) |
 
 ## Data
 
@@ -151,7 +157,7 @@ C2 is a C++17 copy of `backtest_ref.py`, with the same rules, loops and order of
 as `analytics_cpp._backtest_cpp.backtest(open, close, short, long, cost_bps=0.0, start=None)` and returns a dict with
 the same fields as the Python `Result`.
 
-**Performance has NOT been measured yet.** That is step C3. This section makes no speed claims.
+**Speed:** a single backtest is not benchmarked. Speed is measured in C3, for the whole sweep.
 
 ### Build and test (repo root, conda env `spt-cpp`)
 
@@ -171,7 +177,7 @@ python -m pytest analytics_cpp/tests -q
 | `src/backtest.hpp` | `struct Metrics`, `struct Result` (the same fields as Python), and the `backtest(...)` declaration |
 | `src/backtest.cpp` | the core. Each Python function has a `static` twin with the same name (`sma`, `signals`, `positions`, `window_returns`, `equity_curve`, `compute_metrics`, `count_entries`, `check_prices`) |
 | `src/bindings.cpp` | the pybind11 module. It only **converts**: NumPy → pointer + length, `None` → `long`, `Result` → dict |
-| `CMakeLists.txt` | one target `_backtest_cpp` and its compiler flags |
+| `CMakeLists.txt` | one target `_backtest_cpp` (C2 and C3 sources) and its compiler flags |
 | `tests/test_cpp_parity.py` | runs C1 and C2 on the same inputs and compares the bits |
 
 - **The core has no pybind11 and no Python.**
@@ -221,7 +227,7 @@ The real compile line (from `ninja -v`):
 - **The difference:** Python's `math.pow` raises where C++ `std::pow` returns a value.
   - Negative base with a non-integer exponent: Python raises ValueError "math domain error"; C++ returns NaN.
   - Result too large: Python raises OverflowError "math range error"; C++ returns inf.
-- **The fix:** `python_pow` in `backtest.cpp` copies CPython's rule. For a finite, non-zero base:
+- **The fix:** `python_pow` (in `src/pymath.hpp` since C3, shared with `sweep.cpp`) copies CPython's rule. For a finite, non-zero base:
   - a NaN result → `std::domain_error`, which pybind11 turns into ValueError;
   - an inf result → `std::overflow_error`, which pybind11 turns into OverflowError.
 - **Tested cases:**
@@ -257,7 +263,7 @@ The real compile line (from `ninja -v`):
 ### 中文说明
 
 - **作用**：C2 用 C++17 把 `backtest_ref.py` 逐行重写，规则、循环和运算顺序完全相同，通过 pybind11 供 Python 调用，返回与
-  Python `Result` 字段相同的 dict。**尚未测量性能**（那是 C3），这里不做任何速度结论。
+  Python `Result` 字段相同的 dict。单次回测的速度没有单独测量；速度在 C3（整个参数扫描）中测量。
 - **分层**：`backtest.cpp` 是纯 C++ 核心，不含 pybind11，所有规则都在这里；`bindings.cpp` 只做转换：
   NumPy 数组 → 指针 + 长度，`None` → `long`，结果 → dict。
 - **数组传递**：
@@ -283,7 +289,302 @@ The real compile line (from `ninja -v`):
 - **Big integers:** a Python int too large for a C++ `int` (as `short`, `long` or `start`) is a TypeError from
   pybind11, where Python would raise ValueError.
 - **Arrays:** longer than `INT_MAX` days → ValueError.
-- **Speed:** not measured yet (C3).
+- **Speed:** measured only for the whole sweep (C3), not for a single backtest.
+
+## C3: parameter sweep, four bit-identical versions
+
+C3 scores every (short, long) pair of a grid on all 25 stocks (^GSPC excluded) over the same window, and does it
+four ways: pure Python, NumPy, C++ on 1 thread and C++ on many threads. All four return **bit-identical** results.
+The benchmark times them on one machine.
+
+### What the sweep computes
+
+- **The grid lives in one module:** `sweep_grid.py`. Every version, the tests and the benchmark take their pairs,
+  start and cost from it.
+
+| grid | shorts | longs | pairs P (short < long) | backtests (x 25 stocks) | windows |
+|---|---|---|---|---|---|
+| full | 5..100 step 1 | 50..300 step 1 | 22,770 | 569,250 | 296 |
+| benchmark | 5..100 step 5 | 50..300 step 5 | 954 | 23,850 | 60 |
+| small (tests) | 5, 20, 50 | 50, 100, 300 | 8 | 200 | 5 |
+
+- **Fixed for every pair:** `START = 300` (window days 300..1468, N = 1169 returns) and `COST_BPS = 0`.
+  The same window for every pair is what makes the pairs comparable.
+- **Pair order:** `for s in shorts: for l in longs: if s < l`. Pair p is `(pair_short[p], pair_long[p])`.
+- **The call** (the same in all four versions):
+  `sweep(open[T, 25], close[T, 25], pair_short[P], pair_long[P], start, cost_bps)`. C++ also takes
+  `n_threads` (None or 0 = all hardware threads).
+- **The result:** a dict of `[25, P]` arrays. `total_return, annualized, sharpe, max_drawdown` are float64;
+  `trades, n_days` are int64. Only the strategy metrics are computed, no buy-and-hold.
+- **Rules:** the same as C1 (see "Exact spec"). Every pair is checked like `backtest()` (same order and messages)
+  before any work starts, so one bad pair rejects the whole grid.
+
+### The shared-prefix SMA (the same in all four versions)
+
+- **C1:** computes SMA_w on day t with a fresh sum: `s = 0.0`, then add `close[a], close[a+1], ...,
+  close[a+w-1]` with a = t − w + 1, then divide once by w.
+- **The observation:** for a fixed start day a, the first w − 1 additions of window w are exactly the whole sum of
+  window w − 1. So all windows can share one pass:
+
+```
+s[a] = 0.0 for every a
+for L = 1 .. max window:
+    s[a] = s[a] + close[a + L - 1]      # for every a: one more price
+    if L is a needed window:
+        SMA_L[a + L - 1] = s[a] / L
+```
+
+- **Tiny example**, close = [10, 11, 12]:
+  - L = 1: s = [10, 11, 12].
+  - L = 2: s = [21, 23, ·], so SMA_2 = [nan, 10.5, 11.5].
+  - L = 3: s[0] = 33, so SMA_3[2] = 11.0.
+  - These are the same additions C1 does (`0.0 + 10 + 11 + 12`, then `/ 3`).
+- **Why it is bit-identical:** every SMA value gets the same additions, in the same order, from the same
+  starting 0.0, then the same single division. Each IEEE-754 operation has exactly one correctly rounded result, so
+  the same operations give the same bits.
+  - Tested: windows 5..300 x 25 stocks in all three implementations, bitwise against `backtest_ref.sma`.
+- **Cost:** O(T · max window) instead of O(T · sum of windows). For the full grid that is 300 passes instead of
+  45,140 per stock; in NumPy, 0.09 s instead of 0.76 s for all windows (pilot).
+  The idea is also the reason all four versions use it: the benchmark compares implementations of the SAME
+  algorithm.
+- **Signal days only:** NumPy and C++ keep the SMA only on days start−1 .. T−2. Those are the only signals that
+  become a position inside the window. C1's "t ≥ long − 1" always holds there, because start ≥ long.
+
+### The four versions
+
+| version | file | how a pair is scored |
+|---|---|---|
+| pure Python | `sweep_ref.py` | per stock: `sma_shared`, then C1's own helpers (`signals`, `positions`, `window_returns`, `equity_curve`, `count_entries`, `compute_metrics`), unchanged |
+| NumPy | `sweep_numpy.py` | per (stock, long window): all shorts of that long at once, arrays `[k shorts, D days]` |
+| C++, 1 thread | `src/sweep.cpp` | one metrics-only loop per (stock, pair), no per-pair allocation |
+| C++, n threads | `src/sweep.cpp` | the same loop; the items are split over `std::thread`s |
+
+All four precompute, once per stock, C1's three candidate returns for every window day (they do not depend on the
+pair): entry `close[t] / open[t] - 1.0 - c`, hold `close[t] / close[t-1] - 1.0`,
+exit `open[t] / close[t-1] - 1.0 - c`. Pure Python gets them inside `window_returns`.
+
+### NumPy: how it stays bit-identical
+
+- **Only elementwise float64 operations** (`+ - * /`, `np.sqrt`, `>`, `np.where`). Each element is rounded once,
+  exactly like one Python float operation. SIMD does not change the result of an elementwise operation.
+  `np.sqrt` is correctly rounded, like `math.sqrt`.
+- **Sums with `np.add.accumulate`, never `np.sum`.**
+  - `accumulate` is strictly sequential: `out[i] = out[i-1] + a[i]`, the same as C1's `for x in r: s = s + x`.
+  - `np.sum` / `np.mean` / `np.std` / `np.dot` use pairwise or blocked summation: (a+b)+(c+d) instead of
+    ((a+b)+c)+d, which rounds differently.
+  - The product for equity is `np.multiply.accumulate(1.0 + r)`. Its first value `1.0 + r0` equals C1's
+    `1.0 * (1.0 + r0)` exactly.
+- **−0.0:** C1 starts its sum at `s = 0.0`, and accumulate starts at `r0` instead. The two differ only if
+  r0 = −0.0 (because 0.0 + (−0.0) = +0.0). So `r0` is first replaced by `0.0 + r0`. This changes nothing else:
+  r is used afterwards only in `(r - mean) * (r - mean)`, where the sign of a zero disappears in the square.
+- **`np.fmax`, not `np.maximum`, for peak and max drawdown.** C1's `if e > peak: peak = e` and
+  `if dd > max_dd` skip a NaN. `fmax` skips NaN too, while `maximum` would pass it on.
+  - This matters only with a +inf price (inf · 0 = NaN). The test `test_numpy_infinite_price_nan_path` fails with
+    `maximum`.
+- **`math.pow` per Python float:** `annualized` is `math.pow(e, 252.0 / N) - 1.0` for each result, so it raises
+  the same `ValueError` / `OverflowError` as C1.
+- **Integers:** trades = `np.count_nonzero(entry)`. Integer counting is exact in any order.
+- **Warnings:** the computation runs under `np.errstate(over="ignore", invalid="ignore")`, because Python floats
+  give inf / NaN silently.
+- **The batch shape:** per (stock, long), `[k, D]`, is within ~2% of the fastest bitwise-identical shape measured
+  (chunks of 64 gathered rows, 12.53 s vs 12.73 s, overlapping min/max). It is kept because it needs no gathers.
+  The table is under "Results". The cause of the slower shapes was not investigated.
+
+### C++: the threading design
+
+- **The core** (`src/sweep.hpp/.cpp`) has no pybind11. It reads row-major `[T, N]` prices through
+  `const double*`.
+- **Two phases**, each run by n `std::thread`s and finished with `join()` before the next one starts:
+  1. **Per stock:** copy the strided column into a contiguous vector, compute the three candidate returns, and
+     compute the SMAs (`sma_signal_days`, shared prefix). Thread k takes stocks k, k + n, k + 2n, ….
+     This phase is small, so an uneven split (25 stocks over 16 threads) costs little.
+  2. **Per (stock, pair) item,** item = stock · P + pair (the output index):
+     - Thread k gets the **contiguous range** `[total·k/n, total·(k+1)/n)`. Every item costs about the same (D days,
+       the same work per day), so equal ranges keep the threads equally busy.
+     - Per item, `score_pair` does one loop over the window days in C1's order: signal → case → r, e, sum, peak,
+       drawdown, trades. A second loop over r gives the variance.
+     - r lives in a scratch buffer that is allocated **once per thread**, not per pair.
+- **No locks:** each item writes only its own output slots, `out.xxx[item]`. Different threads never write the same
+  element, so the result does not depend on the thread count.
+  - Tested: 1, 2, 3, 7 and 16 threads are bitwise identical on the full grid. More threads than items is cut to
+    the number of items.
+- **First error wins:**
+  - An exception must not leave a thread (that ends the program). Each thread catches its first error into a
+    `std::exception_ptr` and stops.
+  - After `join()`, the main thread rethrows the error of the first thread (lowest k) that has one. The ranges are
+    in increasing order, so that is the smallest failing item: the same error sweep_ref (and 1 thread) raises.
+  - Tested with two stocks, one overflowing and one with a domain error, in both orders and with 1, 2 and 16
+    threads.
+- **GIL released:**
+  - The binding checks the shapes and converts the pair lists to `std::vector<int>` while it holds the GIL.
+  - Then it runs `sweep()` inside `{ py::gil_scoped_release release; ... }`. The GIL is taken back at the closing
+    brace, also when `sweep()` throws.
+  - The `open` / `close` parameters keep the arrays alive during the call.
+- **Numerics:** the same as C2. `-O2 -std=c++17 -ffp-contract=off`, no `-ffast-math`, no LTO. `python_pow` comes
+  from `src/pymath.hpp`.
+
+### Build, test and benchmark (repo root, conda env `spt-cpp`)
+
+```bash
+cmake -S analytics_cpp -B analytics_cpp/build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build analytics_cpp/build
+python -m pytest analytics_cpp/tests -q                    # 840 tests, about 40 s (121 in test_sweep.py)
+python -m analytics_cpp.bench_sweep --quick                # bench grid, 1 run, writes nothing (about 30 s)
+python -m analytics_cpp.bench_sweep --batch-shapes         # the full benchmark (about 35 min)
+```
+
+- **Timed region:** one sweep call on the already-loaded `[T, 25]` arrays, from the call to the returned dict. It
+  includes:
+  - the version's own input checks and conversion (`tolist`, transpose, column copy);
+  - the SMA precompute;
+  - all (stock, pair) backtests;
+  - building the output arrays.
+
+  Not timed: loading the cache, imports, the warm-up, the bitwise checks.
+- **Per version:** 1 untimed warm-up, then 5 timed runs (`time.perf_counter`). The report gives median, min and max;
+  speedups are ratios of medians.
+- **Before any timing:** the warm-up result must be bitwise identical to the pure-Python result on the same grid,
+  and every timed run is checked again. Otherwise the script stops without reporting.
+- **Refuses** to run if the `.so` is older than `src/` or `CMakeLists.txt`.
+- **Records the environment:** CPU, cores, nproc, WSL, kernel, Python, NumPy, g++, the real compile flags (from
+  `build/compile_commands.json`) and the git HEAD.
+- **Writes** `results/bench_sweep.md` and `.json` (committed), and the full-grid C++ results to
+  `data/sweep_full_cpp.npz` (git-ignored, for C4).
+
+### Results (`results/bench_sweep.md`, git HEAD b434c67)
+
+**Machine:**
+- AMD Ryzen 7 260 laptop CPU, 8 physical cores x 2 threads (SMT), nproc 16;
+- WSL2 (kernel 6.6.87.2) on Windows 11 (build 26200, checked manually; not recorded by the benchmark script);
+- Python 3.12.16, NumPy 2.5.5, g++ 15.3.0 (conda-forge).
+
+The CPU frequency was not pinned and other Windows processes were not stopped.
+
+**Headline (full grid, 569,250 backtests):**
+- C++ on 1 thread is **10.7x** faster than the fastest bitwise-identical NumPy version (12.527 s), and **57x**
+  faster on 16 threads.
+- Against pure Python (176 s) it is 151x and 802x.
+
+Full grid:
+
+| version | threads | median (s) | min (s) | max (s) | vs fastest NumPy shape (12.527 s) | vs sweep_numpy.sweep | vs pure Python |
+|---|---|---|---|---|---|---|---|
+| pure Python | 1 | 176.023 | 175.734 | 183.907 | 0.07x | 0.07x | 1.0x |
+| NumPy (`sweep_numpy.sweep`) | 1 | 12.841 | 12.648 | 12.952 | 0.98x | 1.0x | 13.7x |
+| C++ | 1 | 1.167 | 1.152 | 1.174 | **10.7x** | 11.0x | 150.8x |
+| C++ | 16 | 0.219 | 0.207 | 0.232 | **57.1x** | 58.5x | 801.9x |
+
+Thread scaling, C++, full grid:
+
+| threads | median (s) | min (s) | max (s) | speedup vs 1 thread | speedup / threads |
+|---|---|---|---|---|---|
+| 1 | 1.167 | 1.152 | 1.174 | 1.00x | 1.00 |
+| 2 | 0.597 | 0.591 | 0.638 | 1.95x | 0.98 |
+| 4 | 0.400 | 0.312 | 0.413 | 2.91x | 0.73 |
+| 8 | 0.247 | 0.220 | 0.258 | 4.72x | 0.59 |
+| 16 | 0.219 | 0.207 | 0.232 | 5.32x | 0.33 |
+
+Benchmark grid (secondary; here the NumPy speedup is against `sweep_numpy.sweep`, because the shapes were measured
+on the full grid only):
+
+| version | threads | median (s) | min (s) | max (s) | vs NumPy | vs pure Python |
+|---|---|---|---|---|---|---|
+| pure Python | 1 | 7.737 | 7.684 | 8.297 | 0.2x | 1.0x |
+| NumPy | 1 | 1.239 | 0.590 | 1.252 | 1.0x | 6.2x |
+| C++ | 1 | 0.0641 | 0.0628 | 0.0657 | 19.3x | 120.7x |
+| C++ | 16 | 0.0138 | 0.0121 | 0.0140 | 89.8x | 561.0x |
+
+NumPy batch shapes (full grid, all bitwise identical to pure Python):
+
+| batch shape | median (s) | min (s) | max (s) |
+|---|---|---|---|
+| per (stock, long) `[k, D]` (`sweep_numpy.sweep`) | 12.733 | 12.607 | 12.845 |
+| per long, all stocks `[k, N, D]` | 19.687 | 19.496 | 19.977 |
+| chunks of 32 gathered rows | 12.855 | 12.720 | 13.031 |
+| chunks of 64 gathered rows (fastest) | 12.527 | 12.490 | 12.719 |
+| chunks of 128 gathered rows | 13.389 | 13.224 | 14.337 |
+| chunks of 256 gathered rows | 14.822 | 14.656 | 15.172 |
+| chunks of 1024 gathered rows | 23.005 | 22.706 | 23.225 |
+| chunks of 4096 gathered rows | 27.348 | 26.675 | 27.555 |
+
+**Reading the numbers:**
+- **Grid size:** the benchmark grid is small (C++ needs milliseconds), so its speedups are less reliable than the
+  full grid's. Its NumPy times also vary a lot (min 0.590 s, median 1.239 s). The full grid is the headline.
+- **Shape ranking:** in an earlier, separate measurement (3 runs, during development), chunks of 128 rows took
+  48–52 s. That did not reproduce here (13.4 s). So the ranking of NumPy shapes is not stable between sessions;
+  only this one controlled run is reported.
+- **NumPy vs pure Python** is only 13.7x. Each NumPy batch is small (k ≤ 96 shorts x 1169 days), and every batch
+  runs about 20 separate whole-array passes (where, accumulate, divide, …). Per backtest, C++ does all of that in
+  one loop over the days, with no temporary arrays.
+
+### Thread scaling: likely causes (NOT profiled)
+
+From 1 to 2 threads the speedup is almost linear (1.95x). After that it flattens: 4.72x at 8 threads (= the
+physical cores) and 5.32x at 16. Nothing was profiled, so these are likely causes, not measured ones:
+
+1. **Laptop frequency boost.** With 1–2 busy cores, a mobile Ryzen runs at a higher clock than with all 8 busy
+   (power and thermal limits). So each thread does less work per second as more cores are in use.
+2. **SMT.** 16 threads run on 8 cores; two threads on one core share its execution units. The per-day loop is a
+   chain of dependent floating-point operations (`e = e * (1.0 + x)`, `e / peak`), so the second thread can only
+   use the core's idle cycles. From 8 to 16 threads the gain is 1.13x.
+3. **Serial parts (Amdahl's law).** Some work is not split or is split unevenly:
+   - the input checks;
+   - phase 1, where 25 stocks over 16 threads means some threads do 2 stocks while others wait;
+   - starting and joining two rounds of threads;
+   - the binding's single-threaded copy of 6 x 569,250 values into NumPy arrays.
+
+   At 0.22 s per run, a few tens of milliseconds of serial work already limit the speedup noticeably.
+4. **Noise.** WSL2 and Windows schedule other work on the same cores: the 4-thread runs range from 0.312 to
+   0.413 s.
+
+### C3 limitations
+
+- **Benchmarked only at cost 0 and start 300.** Other costs and starts are covered by the parity tests (random
+  stocks, costs 0 / 2.5 / 10 / 50 bps), not timed.
+- **One machine, one session, 5 runs.** The frequency was not pinned and the machine was not idle, so the
+  numbers are for this laptop under WSL2, not general.
+- **Bit equality** is verified on this platform only (x86-64, GCC 15.3, the conda-forge libm, NumPy 2.5.5). The
+  elementwise operations are correctly rounded everywhere, but `pow` (annualized) may round differently in
+  another libm, as in C2.
+- **Argument order in C++:** pybind11 converts the arguments before the shape checks run. So with a float window
+  AND a bad shape, C++ raises TypeError where Python raises ValueError. The same holds for Python ints too large
+  for a C++ `int` (as in C2).
+- **GIL released:** the caller must not change the input arrays from another Python thread during a C++ sweep call.
+- **Memory:** NumPy and C++ keep every needed SMA on the window days for all stocks at once:
+  25 x 296 x 1169 doubles ≈ 69 MB for the full grid.
+- **On an error,** the other threads finish their own ranges first (wasted work, only on the error path).
+
+### 中文说明
+
+- **作用**：对 25 只股票，在同一窗口（第 300 天起，费用 0）上计算所有 (short, long) 参数组合的策略指标。
+  - 全网格 22,770 对 × 25 = 569,250 次回测；基准网格 954 对。
+  - 网格只在 `sweep_grid.py` 中定义一次。
+  - 四个版本（纯 Python、NumPy、C++ 单线程、C++ 多线程）的结果逐位相同。
+- **共享前缀 SMA**：固定起点 a 时，窗口 w 的前 w−1 次加法正好就是窗口 w−1 的全部和。
+  - 所以一次遍历 L = 1..300，每步对每个起点再加一个价格；L 是需要的窗口时除以 L。
+  - 每个 SMA 的加法与 C1 完全相同、顺序相同，所以逐位相等（窗口 5..300 × 25 只股票，三种实现都已测试）。
+- **NumPy 的逐位规则**：
+  - 只用逐元素运算（每个元素只舍入一次）。
+  - 求和用 `np.add.accumulate`（严格顺序累加），不用 `np.sum`（成对求和，舍入不同）。
+  - 第一项先做 `0.0 + r0`，以处理 −0.0。
+  - 峰值和回撤用 `np.fmax`，因为它与 C1 一样跳过 NaN。
+  - 年化收益对每个结果单独调用 `math.pow`，异常也相同。
+- **C++ 多线程**：分两个阶段，每个阶段结束都 `join`。
+  - 阶段一按股票；阶段二把（股票，参数对）任务按连续区间平均分给各线程。
+  - 每个任务只写自己的输出位置，不需要锁，结果与线程数无关。
+  - 线程内捕获异常，`join` 之后重新抛出编号最小的错误（与单线程相同）。
+  - 计算期间释放 GIL。
+- **结果**（AMD Ryzen 7 260 笔记本，8 核 16 线程，WSL2）：全网格上 C++ 单线程比最快的 NumPy 版本快 10.7 倍，
+  16 线程快 57 倍；相对纯 Python（176 秒）分别快 151 倍和 802 倍。
+- **线程扩展**（未做性能剖析，只是可能原因）：2 线程接近线性（1.95 倍），8 线程 4.72 倍，16 线程 5.32 倍。可能原因：
+  - 笔记本 CPU 多核同时工作时频率降低；
+  - SMT 的两个线程共享一个核心的执行单元，而循环是相互依赖的浮点运算链；
+  - 串行部分（输入检查、阶段一分配不均、线程创建、把结果复制成 NumPy 数组）；
+  - WSL2 / Windows 的调度噪声。
+- **局限**：
+  - 只在一台机器、一次会话中测量，频率未固定；
+  - 逐位相同只在本平台验证；
+  - 基准网格太小，结论以全网格为准；
+  - NumPy 批形状的排名在不同会话之间不稳定。
 
 ## Limitations and decisions
 

@@ -14,9 +14,12 @@ No reductions (np.sum / mean / std / dot use pairwise or reordered sums).
 
 Batch: one (stock, long window) at a time, all shorts of that long at once:
 arrays [k shorts, D window days], days on the contiguous last axis.
-This was the fastest bitwise-equal shape measured, compared with per long
-for all stocks at once ([k, N, D]) and fixed chunks of R gathered
-(pair, stock) rows. The cause of the slower shapes was not investigated.
+On the full grid it was within ~2% of the fastest bitwise-equal shape
+measured (fixed chunks of 64 gathered (pair, stock) rows; the min/max ranges
+overlap, so the gap is run-to-run noise). It is kept because it needs no
+gathers. Also measured: per long for all stocks at once ([k, N, D]) and
+other chunk sizes, all slower. The cause of the slower shapes was not
+investigated.
 Timings: results/bench_sweep.md (python -m analytics_cpp.bench_sweep --batch-shapes).
 """
 import math
