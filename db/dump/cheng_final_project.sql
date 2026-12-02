@@ -1012,6 +1012,13 @@ CREATE TABLE public.cash_transaction (
 
 
 --
+-- Name: TABLE cash_transaction; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.cash_transaction IS 'Deposit or withdrawal after the starting cash; insert-only (UPDATE/DELETE blocked by trigger).';
+
+
+--
 -- Name: cash_transaction_cash_txn_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
@@ -1044,6 +1051,13 @@ CREATE TABLE public.daily_price (
 
 
 --
+-- Name: TABLE daily_price; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.daily_price IS 'Weak entity of stock: one OHLC + volume row per (ticker, price_date), loaded from Yahoo Finance, insert-only.';
+
+
+--
 -- Name: exchange; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1052,6 +1066,13 @@ CREATE TABLE public.exchange (
     exchange_name character varying(50) NOT NULL,
     CONSTRAINT chk_exchange_name_not_blank CHECK ((btrim((exchange_name)::text) <> ''::text))
 );
+
+
+--
+-- Name: TABLE exchange; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.exchange IS 'Lookup: exchange a stock is listed on (NASDAQ, NYSE, ...).';
 
 
 --
@@ -1080,6 +1101,13 @@ CREATE TABLE public.investor (
     CONSTRAINT chk_investor_email_format CHECK (((email)::text ~ '^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$'::text)),
     CONSTRAINT chk_investor_name_not_blank CHECK ((btrim((name)::text) <> ''::text))
 );
+
+
+--
+-- Name: TABLE investor; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.investor IS 'A user of the tracker; email is unique case-insensitively (uq_investor_email_lower).';
 
 
 --
@@ -1113,6 +1141,13 @@ CREATE TABLE public.portfolio (
 
 
 --
+-- Name: TABLE portfolio; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.portfolio IS 'A paper-trading account of one investor; starting_cash is available from start_date; cash and holdings are derived (v_cash_balance, v_holdings).';
+
+
+--
 -- Name: portfolio_portfolio_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
@@ -1135,6 +1170,13 @@ CREATE TABLE public.sector (
     sector_name character varying(50) NOT NULL,
     CONSTRAINT chk_sector_name_not_blank CHECK ((btrim((sector_name)::text) <> ''::text))
 );
+
+
+--
+-- Name: TABLE sector; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.sector IS 'Lookup: industry sector of a stock (Technology, Healthcare, ...).';
 
 
 --
@@ -1169,6 +1211,13 @@ CREATE TABLE public.stock (
 
 
 --
+-- Name: TABLE stock; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.stock IS 'One row per ticker; the S&P 500 benchmark is ^GSPC with security_type INDEX and no sector/exchange.';
+
+
+--
 -- Name: trade; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1184,6 +1233,13 @@ CREATE TABLE public.trade (
     CONSTRAINT chk_trade_shares CHECK ((shares > 0)),
     CONSTRAINT chk_trade_type CHECK (((trade_type)::text = ANY ((ARRAY['BUY'::character varying, 'SELL'::character varying])::text[])))
 );
+
+
+--
+-- Name: TABLE trade; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.trade IS 'BUY/SELL of whole shares at a historical price; FK (ticker, trade_date) -> daily_price requires price data that day.';
 
 
 --
@@ -1204,6 +1260,13 @@ CREATE TABLE public.trade_audit (
     trade_date date NOT NULL,
     CONSTRAINT chk_trade_audit_operation CHECK (((operation)::text = ANY ((ARRAY['UPDATE'::character varying, 'DELETE'::character varying])::text[])))
 );
+
+
+--
+-- Name: TABLE trade_audit; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.trade_audit IS 'Snapshot of a trade''s OLD row on UPDATE/DELETE (trigger); no FKs on purpose so history survives deletes.';
 
 
 --
@@ -1305,6 +1368,13 @@ CREATE TABLE public.watchlist (
 
 
 --
+-- Name: TABLE watchlist; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.watchlist IS 'A named list of tickers an investor watches; names unique per investor.';
+
+
+--
 -- Name: watchlist_item; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1315,6 +1385,13 @@ CREATE TABLE public.watchlist_item (
     target_price numeric(12,2),
     CONSTRAINT chk_watchlist_target_positive CHECK ((target_price > (0)::numeric))
 );
+
+
+--
+-- Name: TABLE watchlist_item; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.watchlist_item IS 'M:N between watchlist and stock, with an optional target price.';
 
 
 --
@@ -41269,6 +41346,13 @@ CREATE INDEX idx_cash_portfolio_date ON public.cash_transaction USING btree (por
 
 
 --
+-- Name: INDEX idx_cash_portfolio_date; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON INDEX public.idx_cash_portfolio_date IS 'Same access pattern for cash: v_cash_balance, fn_portfolio_history (history replay), max(txn_date) in fn_event_date_order and the app''s default event date read ONE portfolio''s cash transactions in date order. Leading portfolio_id serves the filter, (txn_date, cash_txn_id) the ORDER BY / max; also serves ON DELETE CASCADE from portfolio.';
+
+
+--
 -- Name: idx_trade_portfolio_date; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -41276,10 +41360,24 @@ CREATE INDEX idx_trade_portfolio_date ON public.trade USING btree (portfolio_id,
 
 
 --
+-- Name: INDEX idx_trade_portfolio_date; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON INDEX public.idx_trade_portfolio_date IS 'Reads of ONE portfolio''s trades in date order: v_cash_balance, fn_portfolio_history (history replay by the trg_*_history_check triggers on every trade change), fn_position_history (v_holdings, fn_holding_pl), max(trade_date) in fn_event_date_order and the app''s default event date. Leading portfolio_id serves the filter, (trade_date, trade_id) the ORDER BY / max. Also serves ON DELETE CASCADE from portfolio (PostgreSQL does not index FK columns automatically).';
+
+
+--
 -- Name: uq_investor_email_lower; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE UNIQUE INDEX uq_investor_email_lower ON public.investor USING btree (lower((email)::text));
+
+
+--
+-- Name: INDEX uq_investor_email_lower; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON INDEX public.uq_investor_email_lower IS 'Enforces case-insensitive email uniqueness (Yumo@x.com = yumo@x.com) on every investor INSERT/UPDATE (app create/edit investor, seed); a plain UNIQUE(email) is case-sensitive. Would also serve WHERE LOWER(email) = LOWER(...) lookups.';
 
 
 --

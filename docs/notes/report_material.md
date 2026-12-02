@@ -217,6 +217,8 @@ Every step that makes a design decision or finds a limitation adds a line here.
 ### Window functions
 <!-- running SUM OVER (ORDER BY ... ROWS UNBOUNDED PRECEDING), PARTITION BY, ROW_NUMBER -->
 
+- **Index and table justifications live in `COMMENT ON`, not only in `--` comments.** pg_dump drops `--` comments, so the dump had no index justification. `db/schema/03_comments.sql` (idempotent, in `db/apply.sql`) adds `COMMENT ON TABLE` for all 11 tables and `COMMENT ON INDEX` for `idx_trade_portfolio_date`, `idx_cash_portfolio_date`, `uq_investor_email_lower` (which queries use each one and why); they appear in the dump and in DBeaver's Properties tab. *Limitation found:* no query reads investors by `LOWER(email)` (there is no login), so `uq_investor_email_lower` is justified by enforcing case-insensitive uniqueness, not by lookup speed (the old `--` comment claimed login-style lookups).
+
 ### Recursive CTE
 <!-- anchor + recursive step, carrying state, matching column types -->
 

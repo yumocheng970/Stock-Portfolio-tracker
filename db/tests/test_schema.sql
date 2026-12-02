@@ -1699,6 +1699,18 @@ SELECT pg_temp.check('  -> Alice untouched (her remaining portfolio and watchlis
     pg_temp.pf('Alice Max') IS NOT NULL AND pg_temp.wl('Alice Tech') IS NOT NULL);
 
 -- =====================================================================
+-- COMMENT ON (db/schema/03_comments.sql): survive pg_dump
+-- =====================================================================
+SELECT pg_temp.check('comments: all 11 tables have a COMMENT ON TABLE',
+    (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = 'public' AND c.relkind = 'r'
+       AND obj_description(c.oid, 'pg_class') IS NOT NULL) = 11);
+SELECT pg_temp.check('comments: the 3 justified indexes have a COMMENT ON INDEX',
+    (SELECT count(*) FROM unnest(ARRAY['idx_trade_portfolio_date', 'idx_cash_portfolio_date',
+                                       'uq_investor_email_lower']) AS i(name)
+     WHERE obj_description(to_regclass(i.name), 'pg_class') IS NOT NULL) = 3);
+
+-- =====================================================================
 -- Report
 -- =====================================================================
 \o

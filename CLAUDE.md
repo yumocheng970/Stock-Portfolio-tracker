@@ -260,6 +260,9 @@ Done so far:
   da.trade_context also returns the latest event (replay order) -> show_context prints
   "New events must be dated on or after D (the latest event: ... / the portfolio's start date)".
   Deposit/Withdraw: preview (trade_preview.cash_preview_text + CASH_FINAL_NOTE) + "Confirm? (y/N)".
+- COMMENT ON (2026-12-02): db/schema/03_comments.sql (in db/apply.sql; idempotent): COMMENT ON TABLE x11
+  + COMMENT ON INDEX idx_trade_portfolio_date / idx_cash_portfolio_date / uq_investor_email_lower
+  (pg_dump drops -- comments, keeps COMMENT ON). 2 SQL tests check they exist.
 Next: final report (docs/notes/report_material.md) + video; right before upload: make dump &&
 make verify-dump, commit, make package
 - Trigger errors: ERRCODE check_violation + USING CONSTRAINT = 'trg_...' so Python maps them

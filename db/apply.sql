@@ -18,6 +18,9 @@
 -- Hide NOTICEs such as "index ... already exists, skipping"
 SET client_min_messages = warning;
 
+-- Table and index comments (COMMENT ON survives pg_dump; -- comments don't)
+\ir schema/03_comments.sql
+
 -- Views (before programmability: functions/triggers use them)
 \ir views/01_v_cash_balance.sql
 \ir views/02_v_holdings.sql

@@ -43,8 +43,9 @@ CREATE TABLE investor (
 
 -- Case-insensitive uniqueness: 'Yumo@x.com' and 'yumo@x.com' collide.
 -- A plain UNIQUE(email) would treat them as different, so we use an
--- expression index instead. It also speeds up login-style lookups
--- written as WHERE LOWER(email) = LOWER(%s).
+-- expression index instead. It would also serve WHERE LOWER(email) = ...
+-- lookups, but no current query does that (no login). COMMENT ON INDEX
+-- in 03_comments.sql (kept in the dump).
 CREATE UNIQUE INDEX uq_investor_email_lower ON investor (LOWER(email));
 
 -- ---------------------------------------------------------------------
